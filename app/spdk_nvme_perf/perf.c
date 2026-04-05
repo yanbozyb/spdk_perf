@@ -1478,7 +1478,7 @@ task_complete(struct perf_task *task)
 	if (spdk_unlikely(ns_ctx->stats.max_tsc < tsc_diff)) {
 		ns_ctx->stats.max_tsc = tsc_diff;
 	}
-	if (spdk_unlikely(g_latency_sw_tracking_level > 0)) {
+	if (spdk_unlikely(ns_ctx->histogram != NULL)) {
 		spdk_histogram_data_tally(ns_ctx->histogram, tsc_diff);
 	}
 
@@ -1919,8 +1919,8 @@ usage(char *program_name)
 	printf("==== LOGGING ====\n\n");
 	printf("\t--log-level <level>   set log level (error, warning, notice, info, debug)\n");
 	printf("\t                   (Note: use -T to enable component-specific logs)\n");
-	printf("\t-L, --enable-sw-latency-tracking enable latency tracking via sw, default: disabled\n");
-	printf("\t\t-L for latency summary, -LL for detailed histogram\n");
+	printf("\t-L, --enable-sw-latency-tracking display software latency histogram output\n");
+	printf("\t\t(default collection is always enabled; -L shows summary, -LL shows detailed histogram)\n");
 	printf("\t-l, --enable-ssd-latency-tracking enable latency tracking via ssd (if supported), default: disabled\n");
 	printf("\t-N, --no-shst-notification no shutdown notification process for controllers, default: disabled\n");
 	printf("\t-Q, --continue-on-error <val> Do not stop on error. Log I/O errors every N times (default: 1)\n");
@@ -1970,16 +1970,71 @@ print_bucket(void *ctx, uint64_t start, uint64_t end, uint64_t count,
 	       so_far_pct, count);
 }
 
+struct percentile_ctx {
+	double p999;
+	double p9999;
+	bool p999_set;
+	bool p9999_set;
+};
+
+static void
+collect_percentiles(void *ctx, uint64_t start, uint64_t end, uint64_t count,
+		    uint64_t total, uint64_t so_far)
+{
+	struct percentile_ctx *pctx = ctx;
+	double so_far_pct;
+
+	if (count == 0 || total == 0) {
+		return;
+	}
+
+	so_far_pct = (double)so_far / (double)total;
+
+	if (!pctx->p999_set && so_far_pct >= 0.999) {
+		pctx->p999 = (double)end * 1000 * 1000 / g_tsc_rate;
+		pctx->p999_set = true;
+	}
+
+	if (!pctx->p9999_set && so_far_pct >= 0.9999) {
+		pctx->p9999 = (double)end * 1000 * 1000 / g_tsc_rate;
+		pctx->p9999_set = true;
+	}
+}
+
+static void
+get_histogram_percentiles(struct spdk_histogram_data *histogram, double *p999, double *p9999)
+{
+	struct percentile_ctx ctx = {};
+
+	*p999 = 0.0;
+	*p9999 = 0.0;
+
+	if (histogram == NULL) {
+		return;
+	}
+
+	spdk_histogram_data_iterate(histogram, collect_percentiles, &ctx);
+	if (ctx.p999_set) {
+		*p999 = ctx.p999;
+	}
+	if (ctx.p9999_set) {
+		*p9999 = ctx.p9999;
+	}
+}
+
 static void
 print_performance(void)
 {
 	uint64_t total_io_completed, total_io_tsc;
 	double io_per_second, mb_per_second, average_latency, min_latency, max_latency;
+	double p999_latency, p9999_latency;
 	double sum_ave_latency, min_latency_so_far, max_latency_so_far;
+	double total_p999_latency, total_p9999_latency;
 	double total_io_per_second, total_mb_per_second;
 	int ns_count;
 	struct worker_thread	*worker;
 	struct ns_worker_ctx	*ns_ctx;
+	struct spdk_histogram_data *total_histogram;
 	uint32_t max_strlen;
 
 	total_io_per_second = 0;
@@ -1988,7 +2043,10 @@ print_performance(void)
 	total_io_tsc = 0;
 	min_latency_so_far = (double)UINT64_MAX;
 	max_latency_so_far = 0;
+	total_p999_latency = 0;
+	total_p9999_latency = 0;
 	ns_count = 0;
+	total_histogram = NULL;
 
 	max_strlen = 0;
 	TAILQ_FOREACH(worker, &g_workers, link) {
@@ -1998,9 +2056,10 @@ print_performance(void)
 	}
 
 	printf("========================================================\n");
-	printf("%*s\n", max_strlen + 60, "Latency(us)");
-	printf("%-*s: %10s %10s %10s %10s %10s\n",
-	       max_strlen + 13, "Device Information", "IOPS", "MiB/s", "Average", "min", "max");
+	printf("%*s\n", max_strlen + 84, "Latency(us)");
+	printf("%-*s: %10s %10s %10s %10s %10s %10s %10s\n",
+	       max_strlen + 13, "Device Information", "IOPS", "MiB/s", "Average", "min", "P99.9", "P99.99",
+	       "max");
 
 	TAILQ_FOREACH(worker, &g_workers, link) {
 		TAILQ_FOREACH(ns_ctx, &worker->ns_ctx, link) {
@@ -2019,10 +2078,20 @@ print_performance(void)
 					max_latency_so_far = max_latency;
 				}
 
-				printf("%-*.*s from core %2u: %10.2f %10.2f %10.2f %10.2f %10.2f\n",
+				get_histogram_percentiles(ns_ctx->histogram, &p999_latency, &p9999_latency);
+
+				if (total_histogram == NULL) {
+					total_histogram = spdk_histogram_data_alloc_sized_ext(
+								  ns_ctx->histogram->granularity, 0, UINT64_MAX);
+				}
+				if (total_histogram != NULL) {
+					spdk_histogram_data_merge(total_histogram, ns_ctx->histogram);
+				}
+
+				printf("%-*.*s from core %2u: %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f\n",
 				       max_strlen, max_strlen, ns_ctx->entry->name, worker->lcore,
 				       io_per_second, mb_per_second,
-				       average_latency, min_latency, max_latency);
+				       average_latency, min_latency, p999_latency, p9999_latency, max_latency);
 				total_io_per_second += io_per_second;
 				total_mb_per_second += mb_per_second;
 				total_io_completed += ns_ctx->stats.io_completed;
@@ -2034,12 +2103,16 @@ print_performance(void)
 
 	if (ns_count != 0 && total_io_completed) {
 		sum_ave_latency = ((double)total_io_tsc / total_io_completed) * 1000 * 1000 / g_tsc_rate;
+		get_histogram_percentiles(total_histogram, &total_p999_latency, &total_p9999_latency);
 		printf("========================================================\n");
-		printf("%-*s: %10.2f %10.2f %10.2f %10.2f %10.2f\n",
+		printf("%-*s: %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f\n",
 		       max_strlen + 13, "Total", total_io_per_second, total_mb_per_second,
-		       sum_ave_latency, min_latency_so_far, max_latency_so_far);
+		       sum_ave_latency, min_latency_so_far, total_p999_latency, total_p9999_latency,
+		       max_latency_so_far);
 		printf("\n");
 	}
+
+	spdk_histogram_data_free(total_histogram);
 
 	if (g_latency_sw_tracking_level == 0 || total_io_completed == 0) {
 		return;
